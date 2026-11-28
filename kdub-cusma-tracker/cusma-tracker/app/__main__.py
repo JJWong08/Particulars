@@ -97,12 +97,15 @@ def main(argv=None):
 
     cfg = load_config(args.config)
     if args.db:
-        from pathlib import Path as P
-        cfg.db_path = P(args.db)
+        cfg.db_path = Path(args.db)
     if args.vault:
+<<<<<<< HEAD
         cfg.vault_paths = [P(v) for v in args.vault]
     if args.product_line:
         cfg.product_line = args.product_line
+=======
+        cfg.vault_paths = [Path(v) for v in args.vault]
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
     rules = json.loads((Path(args.config).parent / "rules.json").read_text(encoding="utf-8")) \
         if args.config else json.loads(
             (Path(__file__).resolve().parent.parent / "rules.json").read_text(encoding="utf-8"))

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 from datetime import date, datetime, timedelta
 
+<<<<<<< HEAD
 from .countries import ISO_CODES, normalize_country
 from .db import audit, now
 from .llm import name_similarity
@@ -19,6 +21,11 @@ from .llm import name_similarity
 TWO_LETTER_CODES = ISO_CODES
 
 
+=======
+from .db import audit, kv_get, kv_set, now, usd_cad_rate
+from .llm import name_similarity, normalize_country
+
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
 def _q(s) -> str:
     return (s or "").strip()
 
@@ -30,17 +37,21 @@ def _d(s):
         return None
 
 
-def _draft_code(value: str) -> str | None:
-    v = re.sub(r"[^A-Za-z]", "", _q(value)).upper()
-    return v if v in TWO_LETTER_CODES else None
+def nonnegative_number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) and result >= 0 else None
 
 
 # ------------------------------------------------------------------ main entry
 
-def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
+def reconcile(conn, cfg, rules, actor: str = "pipeline", *, commit=True) -> dict:
     today = date.today()
     pl = cfg.product_line
 
+<<<<<<< HEAD
     # Carry acknowledged/resolved state across rebuilds keyed by stable evidence
     # identity (kind + subject + evidence pointers) - never by message text,
     # because messages embed live values like "N days ago".
@@ -48,31 +59,57 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     for r in conn.execute("SELECT * FROM flags WHERE status != 'open'"):
         prior[(r["kind"], str(r["subject_ref"]), r["evidence_doc_id"],
                r["evidence_claim_id"])] = (r["status"], r["resolved_at"])
+=======
+    # Open browser tabs may still hold old action URLs. Keep IDs for the same
+    # finding and never give a retired ID to a different one.
+    def flag_key(kind, subject, message):
+        if kind == "EXPIRED_CERT":
+            message = re.sub(r"\(\d+ days ago\)", "", message)
+        return kind, subject, message
+
+    prior = {flag_key(r["kind"], r["subject_ref"], r["message"]): r
+             for r in conn.execute("SELECT * FROM flags")}
+    last_flag = max([int(kv_get(conn, "last_flag_id", "0"))] + [r["id"] for r in prior.values()])
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
     conn.execute("DELETE FROM flags")
     conn.execute("DELETE FROM inputs")
     conn.execute("DELETE FROM suppliers")
     kept_hs = {}
-    for r in conn.execute("SELECT * FROM hs_suggestions WHERE status != 'proposed'"):
+    for r in conn.execute("SELECT * FROM hs_suggestions"):
         kept_hs[(r["subject_ref"], r["hs_code"])] = dict(r)
     conn.execute("DELETE FROM hs_suggestions")
 
-    flag_rows: list[dict] = []
+    flag_rows = {}
 
     def add_flag(kind, severity, stype, sref, message, doc_id=None, claim_id=None):
+<<<<<<< HEAD
         carried = prior.get((kind, str(sref), doc_id, claim_id), ("open", None))
         flag_rows.append({
             "kind": kind, "severity": severity, "subject_type": stype,
             "subject_ref": str(sref), "message": message,
             "evidence_doc_id": doc_id, "evidence_claim_id": claim_id,
             "status": carried[0], "resolved_at": carried[1],
+=======
+        flag_rows.setdefault(flag_key(kind, str(sref), message), {
+            "kind": kind, "severity": severity, "subject_type": stype,
+            "subject_ref": str(sref), "message": message,
+            "evidence_doc_id": doc_id, "evidence_claim_id": claim_id,
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
         })
 
     suppliers = _build_suppliers(conn)
     doc2sup = _link_docs_to_suppliers(conn, suppliers)
 
+<<<<<<< HEAD
     inputs, current_eff = _build_inputs(conn, pl, suppliers, add_flag)
     _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff)
     _resolve_inputs(conn, inputs, add_flag)
+=======
+    inputs, current_eff = _build_inputs(conn, cfg, pl, suppliers, add_flag)
+    stale_docs = _check_stale(conn, current_eff, cfg, add_flag)
+    _attach_evidence(conn, inputs, doc2sup, suppliers, stale_docs)
+    _resolve_inputs(conn, inputs, add_flag, regional)
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
 
     _check_certs(conn, today, add_flag)
     _check_duplicates(conn, doc2sup, add_flag)
@@ -80,17 +117,30 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     _check_attachment_refs(conn, inputs, add_flag)
     _check_marketing(conn, inputs, add_flag)
     _check_currency(conn, inputs, cfg, add_flag)
-    _check_stale(conn, current_eff, cfg, add_flag)
     _check_noise(conn, add_flag)
 
-    for row in flag_rows:
+    for key, row in flag_rows.items():
+        old = prior.get(key)
+        if not old:
+            last_flag += 1
         conn.execute(
+<<<<<<< HEAD
             "INSERT INTO flags (kind, severity, subject_type, subject_ref, message,"
             " evidence_doc_id, evidence_claim_id, status, resolved_at, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (row["kind"], row["severity"], row["subject_type"], row["subject_ref"],
              row["message"], row["evidence_doc_id"], row["evidence_claim_id"],
              row["status"], row["resolved_at"], now()))
+=======
+            "INSERT INTO flags (id, kind, severity, subject_type, subject_ref, message,"
+            " evidence_doc_id, evidence_claim_id, status, created_at, resolved_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (old["id"] if old else last_flag, row["kind"], row["severity"], row["subject_type"], row["subject_ref"],
+             row["message"], row["evidence_doc_id"], row["evidence_claim_id"],
+             old["status"] if old else "open", old["created_at"] if old else now(),
+             old["resolved_at"] if old else None))
+    kv_set(conn, "last_flag_id", str(last_flag), commit=False)
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
 
     _seed_hs(conn, rules, pl, inputs, kept_hs)
 
@@ -98,8 +148,9 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     for r in conn.execute("SELECT kind, COUNT(*) AS n FROM flags GROUP BY kind"):
         counts[r["kind"]] = r["n"]
     audit(conn, actor, "reconcile", "product_line", pl, None,
-          {"flags": len(flag_rows), "inputs": len(inputs), "by_kind": counts})
-    conn.commit()
+          {"flags": len(flag_rows), "inputs": len(inputs), "by_kind": counts}, commit=False)
+    if commit:
+        conn.commit()
     return {"flags": len(flag_rows), "inputs": len(inputs), "by_kind": counts,
             "current_eff_date": current_eff}
 
@@ -109,7 +160,7 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
 def _build_suppliers(conn) -> dict:
     suppliers: dict[str, dict] = {}
     for c in conn.execute(
-            "SELECT * FROM claims WHERE subject_type = 'supplier' ORDER BY id"):
+            "SELECT * FROM active_claims WHERE subject_type = 'supplier' ORDER BY id"):
         code = _q(c["subject_ref"]).upper()
         if not code:
             continue
@@ -137,7 +188,7 @@ def _build_suppliers(conn) -> dict:
 def _link_docs_to_suppliers(conn, suppliers) -> dict:
     doc2sup: dict[int, str] = {}
     rows = conn.execute(
-        "SELECT doc_id, MIN(value) AS company FROM claims"
+        "SELECT doc_id, MIN(value) AS company FROM active_claims"
         " WHERE subject_type = 'doc' AND predicate = 'company_line'"
         " GROUP BY doc_id").fetchall()
     for r in rows:
@@ -155,14 +206,17 @@ def _link_docs_to_suppliers(conn, suppliers) -> dict:
 
 def _build_inputs(conn, pl, suppliers, add_flag):
     revs: dict[str, dict] = {}
-    for c in conn.execute(
-            "SELECT * FROM claims WHERE subject_type = 'bom_line' ORDER BY id"):
-        if (c["predicate"] == "parent_item" and _q(c["value"]).upper() != pl.upper()):
-            continue
-        if c["predicate"] == "parent_item" and _q(c["value"]).upper() == pl.upper():
-            rev = _q(c["note"].replace("bom rev=", "")) or "?"
-            revs.setdefault(rev, {"eff": None, "comps": {}})
-            continue
+    # All fields from a structured BOM row cite the same source line. The same
+    # component can also occur in a different assembly, even on the same page.
+    for c in conn.execute("""
+            SELECT c.* FROM active_claims c
+            WHERE c.subject_type = 'bom_line' AND c.predicate != 'parent_item'
+              AND EXISTS (
+                SELECT 1 FROM active_claims p WHERE p.subject_type = 'bom_line'
+                  AND p.predicate = 'parent_item' AND upper(trim(p.value)) = upper(?)
+                  AND p.doc_id = c.doc_id AND p.page = c.page
+                  AND p.subject_ref = c.subject_ref AND p.quote = c.quote)
+            ORDER BY c.id""", (pl,)):
         m = re.search(r"rev=([A-Za-z0-9]+)", c["note"] or "")
         rev = m.group(1) if m else "?"
         comp = _q(c["subject_ref"])
@@ -206,18 +260,11 @@ def _build_inputs(conn, pl, suppliers, add_flag):
     for comp, row in current["comps"].items():
         vendor_code = _q(row.get("vendor_code")).upper() or None
         sup = suppliers.get(vendor_code) if vendor_code else None
-        currency = (sup or {}).get("currency") or "CAD"
-        try:
-            qty = float(row.get("qty_per") or 0)
-        except ValueError:
-            qty = 0.0
-        try:
-            std = float(row.get("std_cost") or 0)
-        except ValueError:
-            std = 0.0
-        try:
-            ext = float(row.get("ext_std_cost") or 0)
-        except ValueError:
+        currency = (sup or {}).get("currency")
+        qty = nonnegative_number(row.get("qty_per"))
+        std = nonnegative_number(row.get("std_cost"))
+        ext = nonnegative_number(row.get("ext_std_cost"))
+        if ext is None and qty is not None and std is not None:
             ext = qty * std
         data = {
             "product_line": pl, "component_item": comp,
@@ -246,12 +293,17 @@ def _build_inputs(conn, pl, suppliers, add_flag):
 
 # ------------------------------------------------------------------ evidence
 
+<<<<<<< HEAD
 def _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff):
     eff = _d(current_eff) or date.today()
     boundary = eff - timedelta(days=getattr(cfg, "stale_days_threshold", 180))
+=======
+def _attach_evidence(conn, inputs, doc2sup, suppliers, stale_docs):
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
     doc_claims: dict[int, dict] = {}
     for c in conn.execute(
-            "SELECT * FROM claims WHERE subject_type = 'doc' ORDER BY id"):
+            "SELECT c.* FROM claims c JOIN docs d ON d.id=c.doc_id"
+            " WHERE c.subject_type = 'doc' AND d.duplicate_of IS NULL ORDER BY c.id"):
         doc_claims.setdefault(c["doc_id"], {}).setdefault(c["predicate"], []).append(c)
 
     for comp, data in inputs.items():
@@ -283,7 +335,7 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff):
             for c in preds.get("origin_mill_location", []):
                 val = _q(c["value"])
                 evidence.append({
-                    "type": "mill", "country": val.upper() if len(val) == 2 and val.upper() in TWO_LETTER_CODES else None,
+                    "type": "mill", "country": normalize_country(val),
                     "raw": _q(c["note"] or val), "doc_id": did, "path": path,
                     "page": c["page"], "quote": c["quote"], "claim_id": c["id"],
                     "claims_status": c["status"], "language": c["language"],
@@ -309,7 +361,7 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff):
                 (comp,)):
             if c["predicate"] == "draft_origin_country":
                 evidence.append({
-                    "type": "draft", "country": _draft_code(c["value"]),
+                    "type": "draft", "country": normalize_country(c["value"]),
                     "raw": _q(c["value"]),
                     "doc_id": c["doc_id"], "path": "", "page": c["page"],
                     "quote": c["quote"], "claim_id": c["id"],
@@ -336,17 +388,36 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff):
             })
         data["evidence"] = evidence
         for e in evidence:
+<<<<<<< HEAD
             if e["doc_id"] and not e.get("path"):
+=======
+            if e.get("doc_id") in stale_docs:
+                e["historical"] = True
+            if e["doc_id"]:
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
                 dr = conn.execute("SELECT path FROM docs WHERE id = ?", (e["doc_id"],)).fetchone()
                 if dr:
                     e["path"] = dr["path"]
 
 
+<<<<<<< HEAD
 def _resolve_inputs(conn, inputs, add_flag):
     for comp, data in inputs.items():
         doc_evidence = [e for e in data["evidence"]
                         if e["type"] in ("origin", "mill") and e.get("country")
                         and not e.get("stale")]
+=======
+def usable_origin_evidence(evidence):
+    """Keep declined and historical citations visible without counting them as proof."""
+    return [e for e in evidence if e["type"] in ("origin", "mill") and e.get("country")
+            and e.get("claims_status") != "rejected" and not e.get("historical")
+            and not e.get("pending_check")]
+
+
+def _resolve_inputs(conn, inputs, add_flag, regional):
+    for comp, data in inputs.items():
+        doc_evidence = usable_origin_evidence(data["evidence"])
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
         codes = sorted({e["country"] for e in doc_evidence})
         approved = [e for e in doc_evidence if e["claims_status"] == "approved"]
 
@@ -363,8 +434,9 @@ def _resolve_inputs(conn, inputs, add_flag):
             (data["status"], data["origin"], json.dumps(data["evidence"], ensure_ascii=False),
              data["id"]))
 
-        drafts = [e for e in data["evidence"] if e["type"] == "draft" and e.get("country")]
-        uncertain = [e for e in data["evidence"] if e["type"] in ("attachment_ref", "uncertainty")]
+        active = [e for e in data["evidence"] if e.get("claims_status") != "rejected"]
+        drafts = [e for e in active if e["type"] == "draft" and e.get("country")]
+        uncertain = [e for e in active if e["type"] in ("attachment_ref", "uncertainty")]
 
         if len(codes) > 1:
             cited = "; ".join(f"{e['path']} p{e['page']}: {e['country']}"
@@ -399,10 +471,10 @@ def _resolve_inputs(conn, inputs, add_flag):
 
 def _check_certs(conn, today, add_flag):
     iso_marketed = conn.execute(
-        "SELECT COUNT(*) AS n FROM claims WHERE predicate = 'marketing_iso_claim'"
+        "SELECT COUNT(*) AS n FROM active_claims WHERE predicate = 'marketing_iso_claim'"
     ).fetchone()["n"]
     for c in conn.execute(
-            "SELECT * FROM claims WHERE predicate = 'cert_expiry_date'"):
+            "SELECT * FROM active_claims WHERE predicate = 'cert_expiry_date'"):
         exp = _d(c["value"])
         if not exp:
             continue
@@ -432,7 +504,7 @@ def _check_duplicates(conn, doc2sup, add_flag):
 
     inv = {}
     for c in conn.execute(
-            "SELECT c.*, d.path AS dpath FROM claims c JOIN docs d ON d.id = c.doc_id"
+            "SELECT c.*, d.path AS dpath FROM active_claims c JOIN docs d ON d.id = c.doc_id"
             " WHERE c.predicate = 'invoice_no' AND d.duplicate_of IS NULL"):
         inv[c["doc_id"]] = (c["value"], c["dpath"])
     done = set()
@@ -457,12 +529,12 @@ def _check_ap(conn, inputs, add_flag):
                    if i.get("vendor_code")}
     rows = {}
     for c in conn.execute(
-            "SELECT * FROM claims WHERE subject_type = 'ap_entry' ORDER BY id"):
+            "SELECT * FROM active_claims WHERE subject_type = 'ap_entry' ORDER BY id"):
         slot = rows.setdefault(_q(c["subject_ref"]), {})
         if c["predicate"] in ("vendor_code", "date", "amount", "currency", "note"):
             slot[c["predicate"]] = _q(c["value"])
     doc_invs = {r["value"] for r in conn.execute(
-        "SELECT DISTINCT value FROM claims WHERE predicate = 'invoice_no'")}
+        "SELECT DISTINCT value FROM active_claims WHERE predicate = 'invoice_no'")}
     for inv, slot in rows.items():
         if inv in doc_invs:
             continue
@@ -482,7 +554,7 @@ def _check_attachment_refs(conn, inputs, add_flag):
     # discussing the missing attachment) are hearsay, not the attachment itself.
     refs = {}
     for c in conn.execute(
-            "SELECT * FROM claims WHERE predicate = 'origin_attachment_ref'"):
+            "SELECT * FROM active_claims WHERE predicate = 'origin_attachment_ref'"):
         refs.setdefault(_q(c["value"]).upper(), []).append(c)
     for ref, claims in refs.items():
         if len({c["doc_id"] for c in claims}) > 1:
@@ -494,15 +566,19 @@ def _check_attachment_refs(conn, inputs, add_flag):
                  f"but does not exist anywhere in the vault.")
 
 
+<<<<<<< HEAD
 def _check_marketing(conn, inputs, add_flag):
     claims = list(conn.execute("SELECT * FROM claims WHERE predicate IN"
+=======
+def _check_marketing(conn, doc2sup, inputs, add_flag, ):
+    claims = list(conn.execute("SELECT * FROM active_claims WHERE predicate IN"
+>>>>>>> 454959944bba06626bf51b33d2301f7b948199a3
                                " ('marketing_claim', 'marketing_iso_claim')"))
     if not claims:
         return
     bad = []
     for comp, data in inputs.items():
-        doc_evidence = [e for e in data["evidence"]
-                        if e["type"] in ("origin", "mill") and e.get("country")]
+        doc_evidence = usable_origin_evidence(data["evidence"])
         codes = {e["country"] for e in doc_evidence}
         if codes - {"CA"}:
             bad.append(f"{comp} ({sorted(codes & (codes - {'CA'}))})")
@@ -523,13 +599,7 @@ def _check_currency(conn, inputs, cfg, add_flag):
     usd = [comp for comp, i in inputs.items() if (i.get("currency") or "").upper() == "USD"]
     if not usd:
         return
-    stored = None
-    for r in conn.execute("SELECT v FROM kv WHERE k = 'fx_usd_cad'"):
-        try:
-            stored = float(r["v"])
-        except (TypeError, ValueError):
-            stored = None
-    rate = stored if stored is not None else cfg.fx.get("USD_CAD")
+    rate, source = usd_cad_rate(conn, cfg.fx)
     if rate is None:
         add_flag("CURRENCY_GAP", "medium", "product_line", cfg.product_line,
                  f"Input(s) priced in USD ({', '.join(usd)}) but no FX rate on file "
@@ -537,24 +607,27 @@ def _check_currency(conn, inputs, cfg, add_flag):
     else:
         add_flag("CURRENCY_RATE_ON_FILE", "info", "product_line", cfg.product_line,
                  f"USD input(s) ({', '.join(usd)}) convert at "
-                 f"{rate} USD/CAD from {'UI decision' if stored is not None else 'config'}.")
+                 f"{rate} CAD per USD from {source}.")
 
 
 def _check_stale(conn, current_eff, cfg, add_flag):
+    stale_docs = set()
     eff = _d(current_eff) or date.today()
     boundary = eff - timedelta(days=cfg.stale_days_threshold)
     rows = conn.execute(
-        "SELECT c.doc_id, c.value AS d, d.path AS path FROM claims c"
+        "SELECT c.doc_id, c.value AS d, d.path AS path FROM active_claims c"
         " JOIN docs d ON d.id = c.doc_id"
         " WHERE c.predicate = 'doc_date' AND d.duplicate_of IS NULL")
     for r in rows:
         dte = _d(r["d"])
         if dte and dte < boundary:
+            stale_docs.add(r["doc_id"])
             add_flag("STALE_EVIDENCE", "info", "doc", r["path"],
                      f"{r['path']} is dated {r['d']}, before the current BOM effective "
                      f"period boundary {boundary.isoformat()}. Kept as history; must not "
                      f"silently feed current-period content calculations.",
                      r["doc_id"])
+    return stale_docs
 
 
 def _check_noise(conn, add_flag):
@@ -586,6 +659,7 @@ def _seed_hs(conn, rules, pl, inputs, kept_hs):
     fg = pl_rules.get("finished_good_hs_suggestion") or {}
     rows = [(pl, fg.get("hs_code", ""), fg.get("description", ""),
              fg.get("rationale", ""))]
+    last_id = max([int(kv_get(conn, "last_hs_id", "0"))] + [r["id"] for r in kept_hs.values()])
     for comp, data in inputs.items():
         seed = seeds.get(comp) or {}
         rows.append((comp, seed.get("hs_code", ""), seed.get("description", ""),
@@ -594,15 +668,13 @@ def _seed_hs(conn, rules, pl, inputs, kept_hs):
         if not code:
             continue
         kept = kept_hs.get((subject, code))
-        if kept:
-            conn.execute(
-                "INSERT INTO hs_suggestions (subject_ref, hs_code, description, rationale,"
-                " source, status, created_at, reviewed_at, reviewed_by)"
-                " VALUES (?, ?, ?, ?, 'seed', ?, ?, ?, ?)",
-                (subject, code, desc, rationale, kept["status"], kept["created_at"],
-                 kept["reviewed_at"], kept["reviewed_by"]))
-        else:
-            conn.execute(
-                "INSERT INTO hs_suggestions (subject_ref, hs_code, description, rationale,"
-                " source, status, created_at) VALUES (?, ?, ?, ?, 'seed', 'proposed', ?)",
-                (subject, code, desc, rationale, now()))
+        if not kept:
+            last_id += 1
+        conn.execute(
+            "INSERT INTO hs_suggestions (id, subject_ref, hs_code, description, rationale,"
+            " source, status, created_at, reviewed_at, reviewed_by)"
+            " VALUES (?, ?, ?, ?, ?, 'seed', ?, ?, ?, ?)",
+            (kept["id"] if kept else last_id, subject, code, desc, rationale,
+             kept["status"] if kept else "proposed", kept["created_at"] if kept else now(),
+             kept["reviewed_at"] if kept else None, kept["reviewed_by"] if kept else None))
+    kv_set(conn, "last_hs_id", str(last_id), commit=False)
