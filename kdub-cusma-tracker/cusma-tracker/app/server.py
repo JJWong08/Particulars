@@ -1,15 +1,26 @@
 """Review-first web UI. No JS build step: server-rendered Jinja2 + forms.
 
-Every mutating action writes an audit entry and redirects - the review trail
-is the product. The word "qualified" is never rendered anywhere.
+Authentication (config.json -> server.auth, on by default to meet the event's
+published-site requirement): login form with an HMAC-signed, HttpOnly,
+SameSite=Lax session cookie. Cross-origin POSTs are rejected (CSRF), no route
+trusts the Referer header for redirects (fixed in-app targets), and
+double-submitted actions do not write phantom audit rows.
+
+Every status-changing action is audited. The word "qualified" is never
+rendered anywhere - this UI is evidence tooling, not decision software.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
+import time
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -23,6 +34,9 @@ from .reconcile import reconcile
 BASE = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 
+COOKIE_NAME = "tracker_session"
+SESSION_TTL = 12 * 3600
+
 
 def create_app(cfg=None):
     cfg = cfg or load_config()
@@ -30,10 +44,63 @@ def create_app(cfg=None):
     app = FastAPI(title=APP_NAME)
     app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
+    auth_cfg = (cfg.server or {}).get("auth", {}) or {}
+    auth_enabled = bool(auth_cfg.get("enabled", True))
+    users = {str(u.get("username")): str(u.get("password"))
+             for u in auth_cfg.get("users", []) if u.get("username")}
+
+    secret_path = Path(cfg.db_path).parent / ".session_secret"
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    if secret_path.exists():
+        secret = secret_path.read_bytes()
+    else:
+        secret = secrets.token_bytes(32)
+        secret_path.write_bytes(secret)
+
     def conn():
         return connect(cfg.db_path)
 
-    def base_ctx(request):
+    def _sign(payload: str) -> str:
+        return hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def make_token(username: str) -> str:
+        payload = f"{int(time.time()) + SESSION_TTL}|{username}"
+        return f"{payload}|{_sign(payload)}"
+
+    def read_token(token: str | None) -> str | None:
+        if not token:
+            return None
+        try:
+            payload, sig = token.rsplit("|", 1)
+            if not hmac.compare_digest(_sign(payload), sig):
+                return None
+            exp_str, username = payload.split("|", 1)
+            if int(exp_str) < time.time():
+                return None
+            return username
+        except Exception:
+            return None
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        path = request.url.path
+        if path == "/login" or path.startswith("/static") or path == "/favicon.ico":
+            return await call_next(request)
+        if auth_enabled:
+            user = read_token(request.cookies.get(COOKIE_NAME))
+            if not user:
+                nxt = quote(path + ("?" + request.url.query if request.url.query else ""))
+                return RedirectResponse(f"/login?next={nxt}", status_code=303)
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            if origin:
+                origin_netloc = urlparse(origin).netloc
+                host = request.headers.get("host", "")
+                if origin_netloc and origin_netloc != host:
+                    return HTMLResponse("Cross-origin POST rejected.", status_code=403)
+        return await call_next(request)
+
+    def base_ctx(request: Request) -> dict:
         c = conn()
         review = {"proposed": 0, "approved": 0, "rejected": 0}
         for r in c.execute("SELECT status, COUNT(*) AS n FROM claims GROUP BY status"):
@@ -43,7 +110,46 @@ def create_app(cfg=None):
             "SELECT COUNT(*) AS n FROM flags WHERE status = 'open'").fetchone()["n"]
         c.close()
         return {"request": request, "app_name": APP_NAME, "disclaimer": DISCLAIMER,
-                "product_line": cfg.product_line, "review": review, "open_flags": open_flags}
+                "product_line": cfg.product_line, "review": review,
+                "open_flags": open_flags, "auth_enabled": auth_enabled,
+                "username": read_token(request.cookies.get(COOKIE_NAME)) if auth_enabled else None}
+
+    # ----------------------------- auth -----------------------------
+    @app.get("/login")
+    def login_form(request: Request, next: str = "/", error: str = ""):
+        if not auth_enabled:
+            return RedirectResponse("/", 303)
+        nxt = next if next.startswith("/") and not next.startswith("//") else "/"
+        return templates.TemplateResponse(request, "login.html",
+                                           {"request": request, "next": nxt, "error": error,
+                                            "app_name": APP_NAME, "disclaimer": DISCLAIMER,
+                                            "product_line": cfg.product_line})
+
+    @app.post("/login")
+    def login_submit(username: str = Form(...), password: str = Form(...),
+                     next: str = Form("/")):
+        ok = username in users and hmac.compare_digest(password, users.get(username, ""))
+        c = conn()
+        if ok:
+            audit(c, username, "login", "session", username, None, {"ok": True})
+        else:
+            audit(c, "anonymous", "login_failed", "session", str(username)[:40],
+                  None, {"ok": False})
+        c.commit()
+        c.close()
+        if not ok:
+            return RedirectResponse("/login?error=1", status_code=303)
+        nxt = next if next.startswith("/") and not next.startswith("//") else "/"
+        resp = RedirectResponse(nxt, status_code=303)
+        resp.set_cookie(COOKIE_NAME, make_token(username), max_age=SESSION_TTL,
+                        httponly=True, samesite="lax")
+        return resp
+
+    @app.get("/logout")
+    def logout():
+        resp = RedirectResponse("/login", status_code=303)
+        resp.delete_cookie(COOKIE_NAME)
+        return resp
 
     # ----------------------------- overview -----------------------------
     @app.get("/")
@@ -51,8 +157,12 @@ def create_app(cfg=None):
         ctx = base_ctx(request)
         c = conn()
         inputs = []
-        for row in c.execute("SELECT * FROM inputs ORDER BY id"):
-            ev = json.loads(row["evidence_json"] or "[]")
+        for row in c.execute("SELECT id, component_item, description, qty_per, uom,"
+                              " std_cost, ext_std_cost, currency, vendor_code,"
+                              " origin_country, status FROM inputs ORDER BY id"):
+            ev = json.loads(c.execute(
+                "SELECT evidence_json FROM inputs WHERE id = ?", (row["id"],)
+            ).fetchone()["evidence_json"] or "[]")
             nflags = c.execute(
                 "SELECT COUNT(*) AS n FROM flags WHERE subject_ref = ? AND status = 'open'",
                 (row["component_item"],)).fetchone()["n"]
@@ -81,19 +191,20 @@ def create_app(cfg=None):
         ctx = base_ctx(request)
         c = conn()
         row = c.execute("SELECT * FROM inputs WHERE component_item = ?",
-                         (component,)).fetchone()
+                        (component,)).fetchone()
         if not row:
             c.close()
-            return templates.TemplateResponse(request, "missing.html", {**ctx, "what": component})
+            return templates.TemplateResponse(request, "missing.html",
+                                              {**ctx, "what": component})
         evidence = json.loads(row["evidence_json"] or "[]")
         claims = []
         for e in evidence:
-            cl = None
-            if e.get("claim_id"):
-                cl = c.execute("SELECT * FROM claims WHERE id = ?", (e["claim_id"],)).fetchone()
             ev = dict(e)
-            if cl:
-                ev["claim"] = dict(cl)
+            if e.get("claim_id"):
+                cl = c.execute("SELECT * FROM claims WHERE id = ?",
+                               (e["claim_id"],)).fetchone()
+                if cl:
+                    ev["claim"] = dict(cl)
             claims.append(ev)
         flags = [dict(r) for r in c.execute(
             "SELECT * FROM flags WHERE subject_ref = ? ORDER BY id", (component,))]
@@ -105,41 +216,51 @@ def create_app(cfg=None):
 
     # ----------------------------- review actions -----------------------------
     @app.post("/claim/{claim_id}/{action}")
-    def claim_action(request: Request, claim_id: int, action: str):
+    def claim_action(claim_id: int, action: str):
         if action not in ("approve", "reject", "repropose"):
             return RedirectResponse("/", 303)
+        target = "/"
         c = conn()
         row = c.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if row:
             new_status = {"approve": "approved", "reject": "rejected",
                           "repropose": "proposed"}[action]
-            c.execute("UPDATE claims SET status = ?, reviewed_at = ?, reviewed_by = ?"
-                      " WHERE id = ?", (new_status, now(), "web-ui", claim_id))
-            audit(c, "web-ui", f"claim:{new_status}", "claim", str(claim_id),
-                  before={"status": row["status"]}, after={"status": new_status})
-            c.commit()
+            if row["status"] != new_status:
+                c.execute("UPDATE claims SET status = ?, reviewed_at = ?, reviewed_by = ?"
+                          " WHERE id = ?", (new_status, now(), "web-ui", claim_id))
+                audit(c, "web-ui", f"claim:{new_status}", "claim", str(claim_id),
+                      before={"status": row["status"]}, after={"status": new_status})
+                c.commit()
+            if row["subject_type"] == "doc":
+                target = f"/doc/{row['doc_id']}"
+            elif row["subject_type"] == "input":
+                target = f"/input/{row['subject_ref']}"
         c.close()
-        return RedirectResponse(request.headers.get("referer") or "/", 303)
+        return RedirectResponse(target, status_code=303)
 
     @app.post("/hs/{hs_id}/{action}")
-    def hs_action(request: Request, hs_id: int, action: str):
+    def hs_action(hs_id: int, action: str):
         if action not in ("confirm", "reject", "repropose"):
             return RedirectResponse("/", 303)
+        target = "/"
         c = conn()
         row = c.execute("SELECT * FROM hs_suggestions WHERE id = ?", (hs_id,)).fetchone()
         if row:
             new_status = {"confirm": "confirmed", "reject": "rejected",
                           "repropose": "proposed"}[action]
-            c.execute("UPDATE hs_suggestions SET status = ?, reviewed_at = ?, reviewed_by = ?"
-                      " WHERE id = ?", (new_status, now(), "web-ui", hs_id))
-            audit(c, "web-ui", f"hs:{new_status}", "hs_suggestion", str(hs_id),
-                  before={"status": row["status"]}, after={"status": new_status})
-            c.commit()
+            if row["status"] != new_status:
+                c.execute("UPDATE hs_suggestions SET status = ?, reviewed_at = ?,"
+                          " reviewed_by = ? WHERE id = ?",
+                          (new_status, now(), "web-ui", hs_id))
+                audit(c, "web-ui", f"hs:{new_status}", "hs_suggestion", str(hs_id),
+                      before={"status": row["status"]}, after={"status": new_status})
+                c.commit()
+            target = f"/input/{row['subject_ref']}"
         c.close()
-        return RedirectResponse(request.headers.get("referer") or "/", 303)
+        return RedirectResponse(target, status_code=303)
 
     @app.post("/flag/{flag_id}/{action}")
-    def flag_action(request: Request, flag_id: int, action: str):
+    def flag_action(flag_id: int, action: str):
         if action not in ("acknowledge", "resolve", "reopen"):
             return RedirectResponse("/flags", 303)
         c = conn()
@@ -147,13 +268,14 @@ def create_app(cfg=None):
         if row:
             new_status = {"acknowledge": "acknowledged",
                           "resolve": "resolved", "reopen": "open"}[action]
-            c.execute("UPDATE flags SET status = ?, resolved_at = ? WHERE id = ?",
-                      (new_status, now() if new_status != "open" else None, flag_id))
-            audit(c, "web-ui", f"flag:{new_status}", "flag", str(flag_id),
-                  before={"status": row["status"]}, after={"status": new_status})
-            c.commit()
+            if row["status"] != new_status:
+                c.execute("UPDATE flags SET status = ?, resolved_at = ? WHERE id = ?",
+                          (new_status, now() if new_status != "open" else None, flag_id))
+                audit(c, "web-ui", f"flag:{new_status}", "flag", str(flag_id),
+                      before={"status": row["status"]}, after={"status": new_status})
+                c.commit()
         c.close()
-        return RedirectResponse(request.headers.get("referer") or "/flags", 303)
+        return RedirectResponse("/flags", status_code=303)
 
     # ----------------------------- worksheet -----------------------------
     @app.get("/worksheet")
@@ -163,21 +285,20 @@ def create_app(cfg=None):
         row = c.execute("SELECT snapshot_json FROM rvc_runs ORDER BY id DESC LIMIT 1").fetchone()
         snapshot = None
         if not row:
-            shot = run_calc(c, cfg, rules, actor="web-ui")
-            snapshot = shot
+            snapshot = run_calc(c, cfg, rules, actor="web-ui")
         else:
             snapshot = json.loads(row["snapshot_json"])
         fx_stored = kv_get(c, "fx_usd_cad")
         needs_rebuild = (fx_stored is not None and
-                          snapshot.get("fx", {}).get("usd_cad") != float(fx_stored))
+                         snapshot.get("fx", {}).get("usd_cad") != float(fx_stored))
         if needs_rebuild:
             snapshot = run_calc(c, cfg, rules, actor="web-ui")
         c.close()
-        ctx.update({"snapshot": snapshot, "fx_stored": fx_stored})
+        ctx.update({"snapshot": snapshot})
         return templates.TemplateResponse(request, "worksheet.html", ctx)
 
     @app.post("/worksheet/fx")
-    def set_fx(request: Request, rate: float = Form(...)):
+    def set_fx(rate: float = Form(...)):
         c = conn()
         before = kv_get(c, "fx_usd_cad")
         kv_set(c, "fx_usd_cad", f"{rate}")
@@ -186,29 +307,30 @@ def create_app(cfg=None):
                                                 "note": "human-recorded decision"})
         run_calc(c, cfg, rules, actor="web-ui")
         c.close()
-        return RedirectResponse("/worksheet", 303)
+        return RedirectResponse("/worksheet", status_code=303)
 
     # ----------------------------- flags board -----------------------------
     @app.get("/flags")
     def flags_board(request: Request, status: str = "open"):
         ctx = base_ctx(request)
         c = conn()
-        q = ("SELECT * FROM flags WHERE status = ?"
-             " ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1"
-             " WHEN 'low' THEN 2 ELSE 3 END, id") if status != "all" else \
-            "SELECT * FROM flags ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium'"\
-            " THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id"
-        params = (status,) if status != "all" else ()
+        if status == "all":
+            q = ("SELECT * FROM flags ORDER BY CASE severity WHEN 'high' THEN 0"
+                 " WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id")
+            params = ()
+        else:
+            q = ("SELECT * FROM flags WHERE status = ?"
+                 " ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1"
+                 " WHEN 'low' THEN 2 ELSE 3 END, id")
+            params = (status,)
         rows = [dict(r) for r in c.execute(q, params)]
         for r in rows:
             if r["evidence_doc_id"]:
                 d = c.execute("SELECT path FROM docs WHERE id = ?",
                               (r["evidence_doc_id"],)).fetchone()
                 r["evidence_path"] = d["path"] if d else None
-        counts = [dict(r) for r in c.execute(
-            "SELECT status, COUNT(*) AS n FROM flags GROUP BY status")]
         c.close()
-        ctx.update({"flags": rows, "status_filter": status, "counts": counts})
+        ctx.update({"flags": rows})
         return templates.TemplateResponse(request, "flags.html", ctx)
 
     # ----------------------------- document browser -----------------------------
@@ -217,11 +339,16 @@ def create_app(cfg=None):
         ctx = base_ctx(request)
         c = conn()
         rows = []
-        for d in c.execute("SELECT * FROM docs ORDER BY id"):
+        for d in c.execute(
+                "SELECT id, path, kind, language, pages, size_bytes, duplicate_of, sha256,"
+                " CASE WHEN meta_json LIKE '%\"sensitive\": true%' THEN 1 ELSE 0 END AS sensitive"
+                " FROM docs ORDER BY id"):
             nclaims = c.execute("SELECT COUNT(*) AS n FROM claims WHERE doc_id = ?",
                                 (d["id"],)).fetchone()["n"]
-            dup = c.execute("SELECT path FROM docs WHERE id = ?",
-                             (d["duplicate_of"],)).fetchone() if d["duplicate_of"] else None
+            dup = None
+            if d["duplicate_of"]:
+                dup = c.execute("SELECT path FROM docs WHERE id = ?",
+                                (d["duplicate_of"],)).fetchone()
             rows.append(dict(d, nclaims=nclaims, dup_path=dup["path"] if dup else None))
         c.close()
         ctx.update({"docs": rows})
@@ -239,7 +366,8 @@ def create_app(cfg=None):
         meta = json.loads(d["meta_json"] or "{}")
         pages = meta.get("pages") or []
         sensitive = bool(meta.get("sensitive"))
-        cl = c.execute("SELECT * FROM claims WHERE id = ?", (claim,)).fetchone() if claim else None
+        cl = c.execute("SELECT * FROM claims WHERE id = ?",
+                       (claim,)).fetchone() if claim else None
         citing = [dict(r) for r in c.execute(
             "SELECT * FROM claims WHERE doc_id = ? ORDER BY id", (doc_id,))]
         c.close()
@@ -257,10 +385,8 @@ def create_app(cfg=None):
                             safe[idx + len(q):])
             rendered.append(safe)
 
-        ctx.update({"doc": dict(d), "pages": rendered,
-                    "meta": {k: v for k, v in meta.items() if k != "pages"},
-                    "sensitive": sensitive, "citing_claims": citing,
-                    "focus_claim": dict(cl) if cl else None})
+        ctx.update({"doc": dict(d), "pages": rendered, "sensitive": sensitive,
+                    "citing_claims": citing, "focus_claim": dict(cl) if cl else None})
         return templates.TemplateResponse(request, "doc.html", ctx)
 
     # ----------------------------- export -----------------------------
@@ -268,9 +394,8 @@ def create_app(cfg=None):
     def export_now(request: Request):
         ctx = base_ctx(request)
         c = conn()
-        files = None
         try:
-            files = export_dossier(c, rules)
+            files = export_dossier(c)
         finally:
             c.close()
         ctx.update({"files": files})
@@ -280,20 +405,20 @@ def create_app(cfg=None):
     def export_latest(ext: str):
         c = conn()
         try:
-            files = export_dossier(c, rules)
+            files = export_dossier(c)
         finally:
             c.close()
         path = files["json"] if ext == "json" else files["csv"]
         return FileResponse(path, filename=Path(path).name)
 
     @app.post("/pipeline/rebuild")
-    def rebuild(request: Request):
+    def rebuild():
         c = conn()
         try:
             reconcile(c, cfg, rules, actor="web-ui")
             run_calc(c, cfg, rules, actor="web-ui")
         finally:
             c.close()
-        return RedirectResponse("/", 303)
+        return RedirectResponse("/", status_code=303)
 
     return app

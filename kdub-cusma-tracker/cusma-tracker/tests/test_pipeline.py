@@ -184,11 +184,16 @@ def test_french_docs_extracted_with_language(env):
         "SELECT * FROM claims WHERE doc_id = ? AND predicate='origin_country'", (fr["id"],)).fetchall()
     assert claims and claims[0]["value"] == "CA"
     assert claims[0]["language"] == "fr"
+    mill = conn.execute(
+        "SELECT * FROM claims WHERE doc_id = ? AND predicate='origin_mill_location'",
+        (fr["id"],)).fetchone()
+    assert mill is not None, "accented French melt-and-pour line must yield mill evidence"
+    assert mill["value"] == "CA"
 
 
 def test_export_dossier(env, tmp_path):
     conn, _ = env
-    files = export_dossier(conn, RULES, out_dir=tmp_path / "exports")
+    files = export_dossier(conn, out_dir=tmp_path / "exports")
     data = json.loads(Path(files["json"]).read_text(encoding="utf-8"))
     assert "disclaimer" in data
     assert len(data["inputs"]) == 6
@@ -199,7 +204,9 @@ def test_export_dossier(env, tmp_path):
 
 def test_mock_vault_if_present(env, tmp_path):
     """If the shipped mock_vault_FAKE_DATA exists next to the project, run the
-    same pipeline against it - it must surface every planted issue too."""
+    same pipeline against it and pin it to BOTH the full planted-issue set AND
+    the answer-key fixture numbers - so fixture, vault and answer key cannot
+    drift apart silently."""
     vault = PROJECT_ROOT.parent / "mock_vault_FAKE_DATA"
     if not vault.exists():
         pytest.skip("mock_vault_FAKE_DATA not present")
@@ -210,7 +217,67 @@ def test_mock_vault_if_present(env, tmp_path):
         extract_all(conn, cfg)
         reconcile(conn, cfg, RULES)
         kinds = {r["kind"] for r in conn.execute("SELECT DISTINCT kind FROM flags")}
-        assert {"CONFLICT_ORIGIN", "EXPIRED_CERT", "CURRENCY_GAP",
-                "MISSING_DOCUMENT", "SENSITIVE_FILE"} <= kinds
+        expected = {
+            "CONFLICT_ORIGIN", "UNKNOWN_ORIGIN", "EXPIRED_CERT", "MISSING_DOCUMENT",
+            "CURRENCY_GAP", "DRAFT_CONFLICT", "REVISION_CONFLICT", "DUPLICATE_FILE",
+            "NEAR_DUPLICATE", "PUBLIC_CLAIM_CONFLICT", "SENSITIVE_FILE",
+            "NO_TRADE_CONTENT", "STALE_EVIDENCE", "DRAFT_UNVERIFIED",
+        }
+        assert expected <= kinds, f"planted kinds missed: {expected - kinds}"
+        kv_set(conn, "fx_usd_cad", "1.0")
+        snap = run_calc(conn, cfg, RULES)
+        assert snap["rvc"]["transaction_value"]["floor"] == pytest.approx(87.51, abs=0.02)
+        assert snap["rvc"]["transaction_value"]["mid"] == pytest.approx(92.25, abs=0.02)
+        assert snap["canadian_content"]["floor"] == pytest.approx(26.94, abs=0.02)
+        assert snap["canadian_content"]["ceiling"] == pytest.approx(90.12, abs=0.02)
     finally:
         conn.close()
+
+
+def test_ingest_is_idempotent(env):
+    conn, cfg = env
+    before = conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
+    stats = ingest(conn, cfg.vault_paths)
+    after = conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
+    assert before == after, "re-ingesting the same vault must not add doc rows"
+    assert stats["unchanged"] >= 1
+
+
+def test_acknowledged_flags_survive_rebuild(env):
+    conn, cfg = env
+    row = conn.execute("SELECT * FROM flags WHERE kind='EXPIRED_CERT'").fetchone()
+    assert row is not None
+    conn.execute("UPDATE flags SET status='acknowledged', resolved_at=? WHERE id=?",
+                 (now(), row["id"]))
+    conn.commit()
+    reconcile(conn, cfg, RULES)
+    kept = conn.execute(
+        "SELECT * FROM flags WHERE kind='EXPIRED_CERT' AND status='acknowledged'").fetchone()
+    assert kept is not None, "acknowledged flag re-opened by rebuild"
+    assert kept["resolved_at"] is not None
+
+
+def test_stale_evidence_marked_and_excluded(env):
+    conn, _ = env
+    stale = conn.execute("SELECT id FROM docs WHERE path LIKE '%NL-25-0416%'").fetchone()
+    row = conn.execute("SELECT * FROM inputs WHERE component_item='RM-STL-HR-476'").fetchone()
+    ev = json.loads(row["evidence_json"])
+    stale_entries = [e for e in ev if e.get("doc_id") == stale["id"]
+                     and e["type"] in ("origin", "mill")]
+    assert stale_entries and all(e.get("stale") for e in stale_entries)
+    assert row["status"] == "conflict", "conflict must rest on current evidence (CA vs US)"
+
+
+def test_fresh_backs_up_instead_of_deleting(tmp_path):
+    from app.__main__ import _open_db
+    db_path = tmp_path / "tracker.db"
+    c = connect(db_path)
+    c.execute("INSERT INTO kv (k, v) VALUES ('human_state', 'approved')")
+    c.commit()
+    c.close()
+    _open_db(Config(vault_paths=[], db_path=db_path), fresh=True)
+    backups = list(tmp_path.glob("tracker-backup-*.db"))
+    assert backups, "--fresh must preserve a timestamped backup, not delete"
+    kept = connect(backups[0])
+    assert kept.execute("SELECT v FROM kv WHERE k='human_state'").fetchone()["v"] == "approved"
+    kept.close()

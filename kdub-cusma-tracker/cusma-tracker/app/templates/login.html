@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sign in — {{ app_name }}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">{{ app_name }}</span>
+  <span style="opacity:.75">{{ product_line }}</span>
+</header>
+<main>
+  <div class="card" style="max-width:420px;margin:60px auto">
+    {% if error %}
+    <div class="notice" style="border-color:#8c1c13;background:#f7e9e7">
+      <b>Login failed.</b> Check the credentials and try again.
+    </div>
+    {% endif %}
+    <h3>Sign in to the review workspace</h3>
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next }}">
+      <p><label>Username<br><input type="text" name="username" required autofocus></label></p>
+      <p><label>Password<br><input type="password" name="password" required></label></p>
+      <p><button type="submit">Sign in</button></p>
+    </form>
+    <p class="small">Demo credentials: <b>demo / demo</b> (set in config.json &rarr; server.auth.users).<br>
+    Sessions are HMAC-signed, HttpOnly, SameSite=Lax cookies; cross-origin POSTs are rejected
+    and every review action is written to the audit log.</p>
+  </div>
+</main>
+<footer>{{ disclaimer }}</footer>
+</body>
+</html>

@@ -12,7 +12,7 @@
     <td>{{ d.nclaims }}</td>
     <td class="small">
       {% if d.duplicate_of %}<span class="badge low">duplicate of {{ d.dup_path }}</span>{% endif %}
-      {% if 'sensitive' in (d.meta_json or '') %}<span class="badge high">sensitive — quarantined</span>{% endif %}
+      {% if d.sensitive %}<span class="badge high">sensitive — quarantined</span>{% endif %}
     </td>
   </tr>
   {% endfor %}

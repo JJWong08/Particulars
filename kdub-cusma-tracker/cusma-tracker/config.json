@@ -16,6 +16,13 @@
   "stale_days_threshold": 180,
   "server": {
     "host": "127.0.0.1",
-    "port": 8000
+    "port": 8000,
+    "auth": {
+      "enabled": true,
+      "note": "Demo credentials for the event's published-site requirement (demo login). Change before any non-demo exposure.",
+      "users": [
+        { "username": "demo", "password": "demo" }
+      ]
+    }
   }
 }

@@ -12,11 +12,11 @@ import json
 import re
 from datetime import date, datetime, timedelta
 
+from .countries import ISO_CODES, normalize_country
 from .db import audit, now
-from .llm import name_similarity, normalize_country
+from .llm import name_similarity
 
-TWO_LETTER_CODES = {"CA", "US", "MX", "CN", "TW", "DE", "FR", "GB", "IT", "JP", "KR",
-                    "IN", "BR", "VN", "TH", "PH", "MX"}
+TWO_LETTER_CODES = ISO_CODES
 
 
 def _q(s) -> str:
@@ -40,11 +40,14 @@ def _draft_code(value: str) -> str | None:
 def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     today = date.today()
     pl = cfg.product_line
-    regional = set(rules.get("regional_countries", ["CA", "US", "MX"]))
 
+    # Carry acknowledged/resolved state across rebuilds keyed by stable evidence
+    # identity (kind + subject + evidence pointers) - never by message text,
+    # because messages embed live values like "N days ago".
     prior = {}
     for r in conn.execute("SELECT * FROM flags WHERE status != 'open'"):
-        prior[(r["kind"], r["subject_ref"], r["message"])] = r["status"]
+        prior[(r["kind"], str(r["subject_ref"]), r["evidence_doc_id"],
+               r["evidence_claim_id"])] = (r["status"], r["resolved_at"])
     conn.execute("DELETE FROM flags")
     conn.execute("DELETE FROM inputs")
     conn.execute("DELETE FROM suppliers")
@@ -56,25 +59,26 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     flag_rows: list[dict] = []
 
     def add_flag(kind, severity, stype, sref, message, doc_id=None, claim_id=None):
+        carried = prior.get((kind, str(sref), doc_id, claim_id), ("open", None))
         flag_rows.append({
             "kind": kind, "severity": severity, "subject_type": stype,
             "subject_ref": str(sref), "message": message,
             "evidence_doc_id": doc_id, "evidence_claim_id": claim_id,
-            "status": prior.get((kind, str(sref), message), "open"),
+            "status": carried[0], "resolved_at": carried[1],
         })
 
     suppliers = _build_suppliers(conn)
     doc2sup = _link_docs_to_suppliers(conn, suppliers)
 
-    inputs, current_eff = _build_inputs(conn, cfg, pl, suppliers, add_flag)
-    _attach_evidence(conn, inputs, doc2sup, suppliers)
-    _resolve_inputs(conn, inputs, add_flag, regional)
+    inputs, current_eff = _build_inputs(conn, pl, suppliers, add_flag)
+    _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff)
+    _resolve_inputs(conn, inputs, add_flag)
 
     _check_certs(conn, today, add_flag)
     _check_duplicates(conn, doc2sup, add_flag)
-    _check_ap(conn, inputs, suppliers, add_flag)
+    _check_ap(conn, inputs, add_flag)
     _check_attachment_refs(conn, inputs, add_flag)
-    _check_marketing(conn, doc2sup, inputs, add_flag)
+    _check_marketing(conn, inputs, add_flag)
     _check_currency(conn, inputs, cfg, add_flag)
     _check_stale(conn, current_eff, cfg, add_flag)
     _check_noise(conn, add_flag)
@@ -82,11 +86,11 @@ def reconcile(conn, cfg, rules, actor: str = "pipeline") -> dict:
     for row in flag_rows:
         conn.execute(
             "INSERT INTO flags (kind, severity, subject_type, subject_ref, message,"
-            " evidence_doc_id, evidence_claim_id, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " evidence_doc_id, evidence_claim_id, status, resolved_at, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (row["kind"], row["severity"], row["subject_type"], row["subject_ref"],
              row["message"], row["evidence_doc_id"], row["evidence_claim_id"],
-             row["status"], now()))
+             row["status"], row["resolved_at"], now()))
 
     _seed_hs(conn, rules, pl, inputs, kept_hs)
 
@@ -149,7 +153,7 @@ def _link_docs_to_suppliers(conn, suppliers) -> dict:
 
 # ------------------------------------------------------------------ inputs
 
-def _build_inputs(conn, cfg, pl, suppliers, add_flag):
+def _build_inputs(conn, pl, suppliers, add_flag):
     revs: dict[str, dict] = {}
     for c in conn.execute(
             "SELECT * FROM claims WHERE subject_type = 'bom_line' ORDER BY id"):
@@ -242,16 +246,13 @@ def _build_inputs(conn, cfg, pl, suppliers, add_flag):
 
 # ------------------------------------------------------------------ evidence
 
-def _attach_evidence(conn, inputs, doc2sup, suppliers):
+def _attach_evidence(conn, inputs, doc2sup, suppliers, cfg, current_eff):
+    eff = _d(current_eff) or date.today()
+    boundary = eff - timedelta(days=getattr(cfg, "stale_days_threshold", 180))
     doc_claims: dict[int, dict] = {}
     for c in conn.execute(
             "SELECT * FROM claims WHERE subject_type = 'doc' ORDER BY id"):
         doc_claims.setdefault(c["doc_id"], {}).setdefault(c["predicate"], []).append(c)
-
-    comp_by_vendor: dict[str, list[str]] = {}
-    for comp, data in inputs.items():
-        if data.get("vendor_code"):
-            comp_by_vendor.setdefault(data["vendor_code"], []).append(comp)
 
     for comp, data in inputs.items():
         evidence = []
@@ -263,7 +264,13 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers):
             preds = doc_claims.get(did, {})
             doc_row = conn.execute("SELECT path FROM docs WHERE id = ?", (did,)).fetchone()
             path = doc_row["path"] if doc_row else str(did)
-            has_multiple = len(comp_by_vendor.get(vendor, [])) > 1
+            doc_date = None
+            for c in preds.get("doc_date", []) or []:
+                dd = _d(c["value"])
+                if dd:
+                    doc_date = dd
+                    break
+            stale_doc = bool(doc_date and doc_date < boundary)
 
             for c in preds.get("origin_country", []):
                 evidence.append({
@@ -271,7 +278,7 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers):
                     "raw": _q(c["value"]), "doc_id": did, "path": path,
                     "page": c["page"], "quote": c["quote"], "claim_id": c["id"],
                     "claims_status": c["status"], "language": c["language"],
-                    "confidence": c["confidence"], "pending_check": has_multiple,
+                    "confidence": c["confidence"], "stale": stale_doc,
                 })
             for c in preds.get("origin_mill_location", []):
                 val = _q(c["value"])
@@ -280,7 +287,7 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers):
                     "raw": _q(c["note"] or val), "doc_id": did, "path": path,
                     "page": c["page"], "quote": c["quote"], "claim_id": c["id"],
                     "claims_status": c["status"], "language": c["language"],
-                    "confidence": c["confidence"], "pending_check": has_multiple,
+                    "confidence": c["confidence"], "stale": stale_doc,
                 })
             for c in preds.get("origin_attachment_ref", []):
                 evidence.append({
@@ -328,19 +335,18 @@ def _attach_evidence(conn, inputs, doc2sup, suppliers):
                 "language": "en", "confidence": "info",
             })
         data["evidence"] = evidence
-        paths = {e["path"] for e in evidence if e["path"]}
         for e in evidence:
-            if e["doc_id"]:
+            if e["doc_id"] and not e.get("path"):
                 dr = conn.execute("SELECT path FROM docs WHERE id = ?", (e["doc_id"],)).fetchone()
                 if dr:
                     e["path"] = dr["path"]
-                    paths.add(dr["path"])
 
 
-def _resolve_inputs(conn, inputs, add_flag, regional):
+def _resolve_inputs(conn, inputs, add_flag):
     for comp, data in inputs.items():
         doc_evidence = [e for e in data["evidence"]
-                        if e["type"] in ("origin", "mill") and e.get("country")]
+                        if e["type"] in ("origin", "mill") and e.get("country")
+                        and not e.get("stale")]
         codes = sorted({e["country"] for e in doc_evidence})
         approved = [e for e in doc_evidence if e["claims_status"] == "approved"]
 
@@ -352,7 +358,7 @@ def _resolve_inputs(conn, inputs, add_flag, regional):
         else:
             data["status"], data["origin"] = "unknown", None
 
-        upd = conn.execute(
+        conn.execute(
             "UPDATE inputs SET status = ?, origin_country = ?, evidence_json = ? WHERE id = ?",
             (data["status"], data["origin"], json.dumps(data["evidence"], ensure_ascii=False),
              data["id"]))
@@ -446,12 +452,7 @@ def _check_duplicates(conn, doc2sup, add_flag):
                          d2)
 
 
-def _supplier_to_input(inputs, vendors_map, vendor_code):
-    comps = [c for c, i in inputs.items() if i["vendor_code"] == vendor_code]
-    return comps[0] if len(comps) == 1 else None
-
-
-def _check_ap(conn, inputs, suppliers, add_flag):
+def _check_ap(conn, inputs, add_flag):
     vendors_map = {i["vendor_code"]: comp for comp, i in inputs.items()
                    if i.get("vendor_code")}
     rows = {}
@@ -483,7 +484,6 @@ def _check_attachment_refs(conn, inputs, add_flag):
     for c in conn.execute(
             "SELECT * FROM claims WHERE predicate = 'origin_attachment_ref'"):
         refs.setdefault(_q(c["value"]).upper(), []).append(c)
-    all_doc_ids = {r["id"] for r in conn.execute("SELECT id FROM docs")}
     for ref, claims in refs.items():
         if len({c["doc_id"] for c in claims}) > 1:
             continue
@@ -494,7 +494,7 @@ def _check_attachment_refs(conn, inputs, add_flag):
                  f"but does not exist anywhere in the vault.")
 
 
-def _check_marketing(conn, doc2sup, inputs, add_flag, ):
+def _check_marketing(conn, inputs, add_flag):
     claims = list(conn.execute("SELECT * FROM claims WHERE predicate IN"
                                " ('marketing_claim', 'marketing_iso_claim')"))
     if not claims:

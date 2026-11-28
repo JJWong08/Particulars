@@ -26,7 +26,9 @@ DEFAULTS = {
     },
     "fx": {"USD_CAD": None},
     "stale_days_threshold": 180,
-    "server": {"host": "127.0.0.1", "port": 8000},
+    "server": {"host": "127.0.0.1", "port": 8000,
+               "auth": {"enabled": True,
+                        "users": [{"username": "demo", "password": "demo"}]}},
 }
 
 

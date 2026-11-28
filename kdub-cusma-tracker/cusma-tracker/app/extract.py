@@ -27,7 +27,7 @@ def _flag_once(conn, kind, severity, subject_ref, message, doc_id=None):
 
 
 def extract_all(conn, cfg, client=None, actor: str = "pipeline", force: bool = False) -> dict:
-    client = client or make_client(cfg.llm)
+    client = client or make_client(cfg.llm, conn=conn)
     stats = {"extracted_docs": 0, "claims": 0, "skipped_sensitive": 0,
              "skipped_other": 0}
     docs = conn.execute(
@@ -46,7 +46,7 @@ def extract_all(conn, cfg, client=None, actor: str = "pipeline", force: bool = F
             continue
         existing = conn.execute(
             "SELECT COUNT(*) AS n FROM claims WHERE doc_id = ?", (doc["id"],)).fetchone()["n"]
-        if existing and not force:
+        if (existing or meta.get("extracted")) and not force:
             stats["skipped_other"] += 1
             continue
 
@@ -70,6 +70,9 @@ def extract_all(conn, cfg, client=None, actor: str = "pipeline", force: bool = F
                  c.get("confidence", "medium"), c.get("note", ""), now()))
         stats["extracted_docs"] += 1
         stats["claims"] += len(claims)
+        meta["extracted"] = True
+        conn.execute("UPDATE docs SET meta_json = ? WHERE id = ?",
+                     (json.dumps(meta, ensure_ascii=False), doc["id"]))
         audit(conn, actor, "extract_doc", "doc", str(doc["id"]),
               None, {"claims": len(claims), "provider": getattr(client, "name", "?")})
     conn.commit()

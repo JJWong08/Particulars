@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from . import APP_NAME, DISCLAIMER
@@ -75,8 +76,12 @@ def _fmt_snapshot(conn) -> None:
 
 
 def _open_db(cfg, fresh: bool):
-    if fresh and Path(cfg.db_path).exists():
-        Path(cfg.db_path).unlink()
+    db = Path(cfg.db_path)
+    if fresh and db.exists():
+        backup = db.with_name(
+            f"{db.stem}-backup-{datetime.now().strftime('%Y%m%dT%H%M%S')}{db.suffix}")
+        db.rename(backup)
+        print(f"  protect: previous database preserved at {backup}")
     return connect(cfg.db_path)
 
 
@@ -85,6 +90,7 @@ def main(argv=None):
     p.add_argument("--config", help="path to config.json")
     p.add_argument("--db", help="override database path")
     p.add_argument("--vault", help="override vault path (repeatable)", action="append")
+    p.add_argument("--product-line", help="override product line (e.g. AMB-220)")
     p.add_argument("--fresh", action="store_true", help="delete the database first")
     p.add_argument("command", help="ingest|extract|reconcile|calc|pipeline|demo|export|serve|reset")
     args = p.parse_args(argv)
@@ -95,6 +101,8 @@ def main(argv=None):
         cfg.db_path = P(args.db)
     if args.vault:
         cfg.vault_paths = [P(v) for v in args.vault]
+    if args.product_line:
+        cfg.product_line = args.product_line
     rules = json.loads((Path(args.config).parent / "rules.json").read_text(encoding="utf-8")) \
         if args.config else json.loads(
             (Path(__file__).resolve().parent.parent / "rules.json").read_text(encoding="utf-8"))
@@ -105,16 +113,22 @@ def main(argv=None):
 
     if args.command == "reset":
         conn.close()
-        if Path(cfg.db_path).exists():
-            Path(cfg.db_path).unlink()
-        print("Database deleted. Fresh start.")
+        db = Path(cfg.db_path)
+        if db.exists():
+            backup = db.with_name(
+                f"{db.stem}-backup-{datetime.now().strftime('%Y%m%dT%H%M%S')}{db.suffix}")
+            db.rename(backup)
+            print(f"Database preserved at {backup}. Fresh start ready.")
+        else:
+            print("No database on file. Fresh start ready.")
         return 0
 
     if args.command in ("ingest", "pipeline", "demo"):
         from .ingest import ingest
         stats = ingest(conn, cfg.vault_paths)
         print(f"  ingest: {stats['docs']} docs, {stats['duplicates']} duplicates, "
-              f"{stats['sensitive']} sensitive-quarantined, {stats['unavailable']} skipped (deps)")
+              f"{stats['unchanged']} unchanged, {stats['sensitive']} sensitive-quarantined, "
+              f"{stats['unavailable']} skipped (deps)")
 
     if args.command in ("extract", "pipeline", "demo"):
         from .extract import extract_all
@@ -134,7 +148,7 @@ def main(argv=None):
 
     if args.command in ("export", "demo"):
         from .export import export_dossier
-        files = export_dossier(conn, rules)
+        files = export_dossier(conn)
         print(f"  export: {files['json']}")
         print(f"          {files['csv']}")
 

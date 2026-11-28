@@ -19,47 +19,14 @@ import io
 import csv
 import json
 import re
-import unicodedata
 import urllib.request
 import urllib.error
 
+from .countries import country_from_location, normalize_country, strip_accents
 from .db import now
 
 
-# ---------------------------------------------------------------- normalizers
-
-def strip_accents(s: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
-
-
-def normalize_country(raw: str) -> str | None:
-    if not raw:
-        return None
-    key = re.sub(r"[^a-z]", "", strip_accents(raw).lower())
-    if not key:
-        return None
-    aliases = {
-        "canada": "CA", "cdn": "CA", "cana": "CA", "canadaca": "CA",
-        "usa": "US", "us": "US", "unitedstates": "US", "etatsunis": "US", "uusa": "US",
-        "mexico": "MX", "mexique": "MX",
-        "china": "CN", "chine": "CN",
-        "taiwan": "TW",
-        "germany": "DE", "allemagne": "DE", "deutschland": "DE",
-        "france": "FR",
-    }
-    return aliases.get(key)
-
-
-def country_from_location(raw: str) -> str | None:
-    t = strip_accents(raw).lower()
-    if any(w in t for w in ("indiana", "usa", "u.s.", "united states", "ohio", "michigan")):
-        return "US"
-    if any(w in t for w in ("québec", "quebec", "canada", "ontario", "shawinigan", "hamilton")):
-        return "CA"
-    if "mexico" in t or "saltillo" in t:
-        return "MX"
-    return None
-
+# ---------------------------------------------------------------- name helpers
 
 def normalize_name(name: str) -> str:
     s = strip_accents(name or "").lower()
@@ -162,8 +129,14 @@ class MockLLM:
         base_conf = "low" if degraded else "medium"
         text = "\n\n".join(pages)
         claims: list[dict] = []
-        if doc["kind"] == "csv" and not degraded:
-            claims.extend(self._structured_csv(doc, text, hints))
+        if doc["kind"] in ("csv", "xlsx") and not degraded:
+            if doc["kind"] == "xlsx":
+                # readers dumps each sheet as '### Sheet: <name>' followed by CSV
+                # rows; parse each sheet chunk with the same structured handlers.
+                for chunk in text.split("### Sheet:")[1:]:
+                    claims.extend(self._structured_csv(doc, chunk, hints))
+            else:
+                claims.extend(self._structured_csv(doc, text, hints))
         claims.extend(self._freetext(doc, pages, base_conf, hints))
         return claims
 
@@ -456,13 +429,24 @@ Return only the JSON object."""
 
 
 class OpenAICompatibleClient:
+    """Talks to any OpenAI-compatible /chat/completions endpoint.
+
+    - Responses are cached in the llm_cache table keyed by model+prompt, so
+      re-runs are free and demo day survives provider outages (the pipeline
+      can be re-run from cache offline).
+    - Transient failures (network, HTTP, JSON) are retried up to max_retries.
+    - Quotes are re-matched against the document text on EVERY run - cached
+      or fresh - so unlocatable quotes never gain trust.
+    """
+
     def __init__(self, base_url: str, model: str, api_key: str,
-                 temperature: float = 0.0, max_retries: int = 2):
+                 temperature: float = 0.0, max_retries: int = 2, conn=None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.temperature = temperature
         self.max_retries = max_retries
+        self.conn = conn
         self.name = "openai-compat"
 
     def _chat(self, user_text: str) -> str:
@@ -484,10 +468,38 @@ class OpenAICompatibleClient:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
 
+    def _chat_with_retry(self, user_text: str) -> str:
+        last = None
+        for _ in range(self.max_retries + 1):
+            try:
+                return self._chat(user_text)
+            except (urllib.error.URLError, urllib.error.HTTPError,
+                    ValueError, KeyError) as exc:
+                last = exc
+        raise RuntimeError(
+            f"LLM request failed after {self.max_retries + 1} attempts: {last}")
+
     def extract(self, doc: dict, pages: list[str]) -> list[dict]:
         text = "\n\n".join(pages)[:60_000]
         user_text = f"DOCUMENT id={doc['id']} path={doc['path']}\n\n{text}"
-        raw = self._chat(user_text)
+        cache_key = hashlib.sha256(
+            (self.model + "|" + SYSTEM_PROMPT + "|" + user_text).encode("utf-8")
+        ).hexdigest()
+        raw = None
+        if self.conn is not None:
+            row = self.conn.execute(
+                "SELECT response FROM llm_cache WHERE key = ?", (cache_key,)).fetchone()
+            if row:
+                raw = row["response"]
+        if raw is None:
+            raw = self._chat_with_retry(user_text)
+            if self.conn is not None:
+                self.conn.execute(
+                    "INSERT INTO llm_cache (key, response, created_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET response = excluded.response,"
+                    " created_at = excluded.created_at",
+                    (cache_key, raw, now()))
+                self.conn.commit()
         data = json.loads(raw or "{}")
         claims_out: list[dict] = []
         for c in data.get("claims", []):
@@ -506,12 +518,12 @@ class OpenAICompatibleClient:
         return claims_out
 
 
-def make_client(cfg_llm: dict, api_key: str | None = None):
+def make_client(cfg_llm: dict, api_key: str | None = None, conn=None):
     provider = (cfg_llm.get("provider") or "mock").lower()
     if provider == "openai-compat" and cfg_llm.get("base_url") and cfg_llm.get("model"):
         import os
         key = api_key or os.environ.get(cfg_llm.get("api_key_env", "LLM_API_KEY"), "")
         return OpenAICompatibleClient(cfg_llm["base_url"], cfg_llm["model"], key,
                                       cfg_llm.get("temperature", 0),
-                                      int(cfg_llm.get("max_retries", 2)))
+                                      int(cfg_llm.get("max_retries", 2)), conn)
     return MockLLM()

@@ -7,7 +7,6 @@ the pipeline continues. Nothing here ever invents content.
 from __future__ import annotations
 
 import email
-import re
 from pathlib import Path
 
 class ReaderUnavailable(Exception):

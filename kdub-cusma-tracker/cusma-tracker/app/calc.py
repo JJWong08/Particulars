@@ -21,7 +21,6 @@ the word 'qualified' is never used.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 
 from .db import audit, now, kv_get
 
@@ -76,7 +75,8 @@ def run_calc(conn, cfg, rules, actor: str = "pipeline") -> dict:
     total_materials_cad = 0.0
     usd_seen = False
     for comp, d in inputs.items():
-        doc_ev = [e for e in d["evidence"] if e["type"] in ("origin", "mill") and e.get("country")]
+        doc_ev = [e for e in d["evidence"] if e["type"] in ("origin", "mill")
+                  and e.get("country") and not e.get("stale")]
         codes = sorted({e["country"] for e in doc_ev})
         docs_distinct = len({e["doc_id"] for e in doc_ev})
         any_approved = any(e.get("claims_status") == "approved" for e in doc_ev)

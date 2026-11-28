@@ -74,7 +74,7 @@ Votre commande : PO-26-0207
 Plaque aluminium 6061-T6 6,35 mm       24      184,00 $ CAD       4 416,00 $ CAD
 
 Pays d'origine : Canada
-Matiere premiere : aluminium fondu et coule a Shawinigan (Quebec)
+Matière première : aluminium fondu et coulé à Shawinigan (Québec)
 Paiement : Net 30 jours - Devise : CAD
 Total : 4 416,00 $ CAD. Merci de votre confiance.
 """,
@@ -82,14 +82,14 @@ Total : 4 416,00 $ CAD. Merci de votre confiance.
 CERTIFICAT D'USINE - EN 10204 TYPE 3.1
 Les Metaux Viger (Exemple) Inc., Saint-Jean-sur-Richelieu (Quebec)
 
-Certificat no L-26-0119                  Date d'emission : 2026-03-14
+Certificat no L-26-0119                  Date d'émission : 2026-03-14
 Facture ref. : MV-26-0231
 Client : Bramhaven Precision (Example) Inc., Brantford (Ontario)
 
-Materiau : Plaque d'aluminium 6061-T6
-Quantite : 24 plaques - Norme : ASTM B209
+Matériau : Plaque d'aluminium 6061-T6
+Quantité : 24 plaques - Norme : ASTM B209
 
-Origine : aluminium fondu et coule a Shawinigan (Quebec), Canada
+Origine : aluminium fondu et coulé à Shawinigan (Québec), Canada
 Pays d'origine : Canada
 """,
 "03_Purchasing/LesMetauxViger_FR/facture_scan_OCR.txt": """
@@ -215,7 +215,6 @@ M. Diaz,Purchasing,519-555-0312,mdiaz.personal@example.example
 
 # HR contact export - DO NOT SHARE
 """,
-"99_Misc/invoice_copy_stale.txt": None,
 }
 
 

@@ -15,6 +15,10 @@
   <a href="/docs">Documents</a>
   <a href="/export">Export</a>
   <span style="opacity:.9">review: {{ review.approved }} approved / {{ review.proposed }} pending</span>
+  {% if auth_enabled %}
+  <span style="opacity:.75">{{ username or "user" }}</span>
+  <a href="/logout">Log out</a>
+  {% endif %}
 </header>
 <main>
 {% block content %}{% endblock %}
